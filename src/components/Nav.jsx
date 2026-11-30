@@ -1,16 +1,19 @@
 import { useEffect, useState } from 'react'
+import { NavLink } from 'react-router-dom'
 import { supabase } from '../supabaseClient'
 import { useCurrentSeason } from '../useCurrentSeason'
+import { fetchAll } from '../lib/db'
 import Logo from './Logo'
 
 const LINKS = [
-  { key: 'dashboard', label: 'Dashboard' },
-  { key: 'teams', label: 'Teams' },
-  { key: 'games', label: 'Games' },
-  { key: 'needsstats', label: 'Needs Stats' },
-  { key: 'tonight', label: "Tonight's Matchups" },
-  { key: 'stats', label: 'Leaders' },
-  { key: 'automation', label: 'Automation' },
+  { to: '/', label: 'Dashboard', end: true },
+  { to: '/game-day', label: 'Game Day' },
+  { to: '/teams', label: 'Teams' },
+  { to: '/games', label: 'Games' },
+  { to: '/needs-stats', label: 'Needs Stats' },
+  { to: '/tonight', label: "Tonight's Matchups" },
+  { to: '/leaders', label: 'Leaders' },
+  { to: '/automation', label: 'Automation' },
 ]
 
 const DEFAULT_SEASONS = ['2026-27', '2025-26']
@@ -21,8 +24,10 @@ function SeasonPill() {
 
   useEffect(() => {
     async function loadSeasons() {
-      const { data } = await supabase.from('games').select('season').not('season', 'is', null)
-      const distinct = new Set([...DEFAULT_SEASONS, ...(data || []).map((g) => g.season)])
+      const data = await fetchAll(() =>
+        supabase.from('games').select('id, season').not('season', 'is', null).order('id')
+      ).catch(() => [])
+      const distinct = new Set([...DEFAULT_SEASONS, ...data.map((g) => g.season)])
       setSeasons([...distinct].sort().reverse())
     }
     loadSeasons()
@@ -69,7 +74,7 @@ function ThemeToggle() {
   )
 }
 
-export default function Nav({ view, setView }) {
+export default function Nav() {
   return (
     <div className="w-full border-b border-line bg-panel print:hidden">
       <div className="max-w-7xl mx-auto px-5 md:px-8 py-3 flex items-center gap-4 flex-wrap">
@@ -79,17 +84,18 @@ export default function Nav({ view, setView }) {
 
         <nav className="flex items-center gap-1 overflow-x-auto flex-nowrap">
           {LINKS.map((l) => (
-            <button
-              key={l.key}
-              onClick={() => setView(l.key)}
-              className={`whitespace-nowrap px-3 py-2 rounded-md text-sm font-medium transition ${
-                view === l.key
-                  ? 'bg-red text-white'
-                  : 'text-chalkdim hover:text-chalk hover:bg-panel2'
-              }`}
+            <NavLink
+              key={l.to}
+              to={l.to}
+              end={l.end}
+              className={({ isActive }) =>
+                `whitespace-nowrap px-3 py-2 rounded-md text-sm font-medium transition ${
+                  isActive ? 'bg-red text-white' : 'text-chalkdim hover:text-chalk hover:bg-panel2'
+                }`
+              }
             >
               {l.label}
-            </button>
+            </NavLink>
           ))}
         </nav>
 

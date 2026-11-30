@@ -1,226 +1,48 @@
 import { useEffect, useState } from 'react'
+import { useNavigate, useParams, Link } from 'react-router-dom'
 import { supabase } from '../supabaseClient'
+import { usePageTitle } from '../lib/usePageTitle'
 import { useCurrentSeason } from '../useCurrentSeason'
-import { parseShotChartPdf } from '../shotChartParser'
-
-const STAT_FIELDS = [
-  { key: 'points', label: 'PTS' },
-  { key: 'two_made', label: '2PM' },
-  { key: 'two_att', label: '2PA' },
-  { key: 'three_made', label: '3PM' },
-  { key: 'three_att', label: '3PA' },
-  { key: 'ft_made', label: 'FTM' },
-  { key: 'ft_att', label: 'FTA' },
-  { key: 'oreb', label: 'OREB' },
-  { key: 'dreb', label: 'DREB' },
-  { key: 'rebounds', label: 'REB' },
-  { key: 'assists', label: 'AST' },
-  { key: 'steals', label: 'STL' },
-  { key: 'blocks', label: 'BLK' },
-  { key: 'turnovers', label: 'TO' },
-  { key: 'fouls', label: 'PF' },
-  { key: 'minutes', label: 'MIN' },
-]
-
-// Hudl's exported box score is pipe-delimited: a game-id line, a header line,
-// then one line per player keyed by jersey number (no player names included).
-// Maps Hudl's column names to this app's stat fields.
-const HUDL_COLUMN_MAP = {
-  Points: 'points',
-  TwoPointsMade: 'two_made',
-  TwoPointAttempts: 'two_att',
-  ThreePointsMade: 'three_made',
-  ThreePointAttempts: 'three_att',
-  FreeThrowsMade: 'ft_made',
-  FreeThrowAttempts: 'ft_att',
-  OffensiveRebounds: 'oreb',
-  DefensiveRebounds: 'dreb',
-  Rebounds: 'rebounds',
-  Assists: 'assists',
-  Steals: 'steals',
-  BlockedShots: 'blocks',
-  Turnovers: 'turnovers',
-  PersonalFouls: 'fouls',
-}
-
-function parseHudlBoxScore(text) {
-  const lines = text.trim().split(/\r?\n/).filter(Boolean)
-  if (lines.length < 3) return []
-  const header = lines[1].split('|')
-  const jerseyIdx = header.indexOf('Jersey')
-  if (jerseyIdx === -1) return []
-
-  const fieldIdx = {}
-  Object.entries(HUDL_COLUMN_MAP).forEach(([hudlKey, ourKey]) => {
-    const idx = header.indexOf(hudlKey)
-    if (idx !== -1) fieldIdx[ourKey] = idx
-  })
-
-  return lines.slice(2).map((line) => {
-    const cols = line.split('|')
-    const jersey = parseInt(cols[jerseyIdx], 10)
-    const stats = {}
-    Object.entries(fieldIdx).forEach(([ourKey, idx]) => {
-      stats[ourKey] = parseInt(cols[idx], 10) || 0
-    })
-    return { jersey, stats }
-  }).filter((row) => !Number.isNaN(row.jersey))
-}
-
-// Parses a single CSV line, respecting double-quoted fields that may
-// themselves contain commas (e.g. "Tavon Washington , LHSOK").
-function parseCsvLine(line) {
-  const result = []
-  let cur = ''
-  let inQuotes = false
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]
-    if (inQuotes) {
-      if (ch === '"') {
-        if (line[i + 1] === '"') {
-          cur += '"'
-          i++
-        } else {
-          inQuotes = false
-        }
-      } else {
-        cur += ch
-      }
-    } else if (ch === '"') {
-      inQuotes = true
-    } else if (ch === ',') {
-      result.push(cur)
-      cur = ''
-    } else {
-      cur += ch
-    }
-  }
-  result.push(cur)
-  return result.map((s) => s.trim())
-}
-
-// Some stat-report CSV exports (e.g. "All Athletes — Averages" reports)
-// include a title line, then a wide header row with several duplicate/blank
-// spacer columns. Player names are included, formatted "Name , TeamAbbrev".
-// Oddly, the points-scored column in these reports is labeled "PF" rather
-// than personal fouls — personal fouls live in a separate "FOUL" column.
-function parseReportCsv(text) {
-  const lines = text.split(/\r?\n/).filter((l) => l.trim() !== '')
-  let header = null
-  let headerIdx = -1
-  for (let i = 0; i < Math.min(lines.length, 5); i++) {
-    const fields = parseCsvLine(lines[i])
-    if (fields.includes('Athletes') && fields.includes('#')) {
-      header = fields
-      headerIdx = i
-      break
-    }
-  }
-  if (!header) return []
-
-  const col = (name) => header.indexOf(name)
-  const jerseyIdx = col('#')
-  const athleteIdx = col('Athletes')
-  const pointsIdx = col('PF')
-  const twoMadeIdx = col('2FGM')
-  const twoAttIdx = col('2FGA')
-  const threeMadeIdx = col('3FGM')
-  const threeAttIdx = col('3FGA')
-  const ftMadeIdx = col('FTM')
-  const ftAttIdx = col('FTA')
-  const orebIdx = col('OREB')
-  const drebIdx = col('DREB')
-  const rebIdx = col('REB')
-  const astIdx = col('AST')
-  const toIdx = col('TO')
-  const stlIdx = col('STL')
-  const blkIdx = col('BLK')
-  const foulIdx = col('FOUL')
-  const minsIdx = col('MINS')
-
-  function num(v) {
-    const n = parseInt(String(v ?? '').replace('%', '').trim(), 10)
-    return Number.isNaN(n) ? 0 : n
-  }
-
-  const rows = []
-  for (let i = headerIdx + 1; i < lines.length; i++) {
-    const fields = parseCsvLine(lines[i])
-    if (fields.length < header.length) continue
-    const jersey = parseInt(fields[jerseyIdx], 10)
-    if (Number.isNaN(jersey)) continue
-    const namePart = (fields[athleteIdx] || '').split(',')[0].trim()
-    const suggestedName = namePart && namePart.toLowerCase() !== 'unknown' ? namePart : null
-    rows.push({
-      jersey,
-      suggestedName,
-      stats: {
-        points: num(fields[pointsIdx]),
-        two_made: num(fields[twoMadeIdx]),
-        two_att: num(fields[twoAttIdx]),
-        three_made: num(fields[threeMadeIdx]),
-        three_att: num(fields[threeAttIdx]),
-        ft_made: num(fields[ftMadeIdx]),
-        ft_att: num(fields[ftAttIdx]),
-        oreb: num(fields[orebIdx]),
-        dreb: num(fields[drebIdx]),
-        rebounds: num(fields[rebIdx]),
-        assists: num(fields[astIdx]),
-        turnovers: num(fields[toIdx]),
-        steals: num(fields[stlIdx]),
-        blocks: num(fields[blkIdx]),
-        fouls: num(fields[foulIdx]),
-        minutes: num(fields[minsIdx]),
-      },
-    })
-  }
-  return rows
-}
-
-// Auto-detects which box score format a file is in and parses it accordingly.
-function parseBoxScoreFile(text) {
-  const lines = text.trim().split(/\r?\n/)
-  if (lines[1] && lines[1].split('|').includes('Jersey')) {
-    return { format: 'hudl', rows: parseHudlBoxScore(text) }
-  }
-  for (let i = 0; i < Math.min(lines.length, 5); i++) {
-    if (parseCsvLine(lines[i]).includes('Athletes')) {
-      return { format: 'csv', rows: parseReportCsv(text) }
-    }
-  }
-  return { format: 'unknown', rows: [] }
-}
-
-// Basketball seasons usually span two calendar years (e.g. a game in
-// Nov 2025 and a game in Feb 2026 are both part of the "2025-26" season).
-// This guesses a sensible default; the season field is always editable.
-function guessSeason(dateStr) {
-  if (!dateStr) return ''
-  const [year, month] = dateStr.split('-').map(Number)
-  if (month >= 7) return `${year}-${String(year + 1).slice(2)}`
-  return `${year - 1}-${String(year).slice(2)}`
-}
+import { todayLocalISO, guessSeason, formatTime } from '../lib/dates'
+import { fetchAll } from '../lib/db'
+import { rosterForSeason } from '../lib/roster'
+import { STAT_FIELDS } from '../lib/boxscore'
+import BoxScoreImport from '../components/BoxScoreImport'
+import { CHECKLIST_ITEMS } from '../lib/checklist'
 
 export default function Games() {
   const [games, setGames] = useState([])
   const [teams, setTeams] = useState([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
   const [showNewGame, setShowNewGame] = useState(false)
-  const [selectedGame, setSelectedGame] = useState(null)
+  const navigate = useNavigate()
+  // Addresses: /games  and  /games/<game id>
+  const gameId = ((useParams()['*'] || '').split('/').filter(Boolean)[0]) || null
+  usePageTitle(gameId ? null : 'Games')
   const [seasonFilter, setSeasonFilter] = useState(null)
   const { season: currentSeason, loading: seasonLoading } = useCurrentSeason()
 
   async function loadAll() {
     setLoading(true)
-    const [{ data: gamesData }, { data: teamsData }] = await Promise.all([
-      supabase
-        .from('games')
-        .select('*, home_team:home_team_id(id,name,color), away_team:away_team_id(id,name,color)')
-        .order('game_date', { ascending: false }),
-      supabase.from('teams').select('*').order('name'),
-    ])
-    setGames(gamesData || [])
-    setTeams(teamsData || [])
+    setLoadError('')
+    try {
+      const [gamesData, { data: teamsData, error: teamsError }] = await Promise.all([
+        fetchAll(() =>
+          supabase
+            .from('games')
+            .select('*, home_team:home_team_id(id,name,color), away_team:away_team_id(id,name,color)')
+            .order('game_date', { ascending: false })
+            .order('id')
+        ),
+        supabase.from('teams').select('*').order('name'),
+      ])
+      if (teamsError) throw teamsError
+      setGames(gamesData || [])
+      setTeams(teamsData || [])
+    } catch (err) {
+      setLoadError(`Couldn't load games: ${err.message || err}`)
+    }
     setLoading(false)
   }
 
@@ -238,12 +60,25 @@ export default function Games() {
   const filteredGames =
     !seasonFilter || seasonFilter === 'all' ? games : games.filter((g) => g.season === seasonFilter)
 
-  if (selectedGame) {
+  if (gameId) {
+    if (loading) return <p className="text-chalkdim">Loading…</p>
+    const selectedGame = games.find((g) => g.id === gameId)
+    if (!selectedGame) {
+      return (
+        <div className="border border-dashed border-line rounded-lg p-10 text-center text-chalkdim">
+          <p className="mb-3">{loadError || "That game wasn't found. It may have been deleted."}</p>
+          <Link to="/games" className="text-sm font-semibold bg-red text-white rounded-md px-4 py-2 hover:bg-red/90">
+            Back to all games
+          </Link>
+        </div>
+      )
+    }
     return (
       <GameDetail
+        key={selectedGame.id}
         game={selectedGame}
         onBack={() => {
-          setSelectedGame(null)
+          navigate('/games')
           loadAll()
         }}
       />
@@ -252,6 +87,11 @@ export default function Games() {
 
   return (
     <div>
+      {loadError && (
+        <p className="text-alert text-sm border border-alert/30 bg-alert/10 rounded-md px-3 py-2 mb-4">
+          {loadError}
+        </p>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
         <h1 className="font-display text-4xl font-bold">Games</h1>
         <div className="flex items-center gap-2">
@@ -308,7 +148,7 @@ export default function Games() {
           {filteredGames.map((g) => (
             <button
               key={g.id}
-              onClick={() => setSelectedGame(g)}
+              onClick={() => navigate(`/games/${g.id}`)}
               className="w-full text-left bg-panel border border-line rounded-lg px-5 py-4 hover:border-red transition flex items-center justify-between"
             >
               <div className="flex items-center gap-4">
@@ -338,12 +178,14 @@ export default function Games() {
 }
 
 function GameForm({ teams, seasons = [], game, onCancel, onSaved, onTeamCreated }) {
-  const [date, setDate] = useState(game?.game_date || new Date().toISOString().slice(0, 10))
-  const [season, setSeason] = useState(game?.season || guessSeason(game?.game_date || new Date().toISOString().slice(0, 10)))
+  const [date, setDate] = useState(game?.game_date || todayLocalISO())
+  const [season, setSeason] = useState(game?.season || guessSeason(game?.game_date || todayLocalISO()))
   const [homeTeamId, setHomeTeamId] = useState(game?.home_team_id || '')
   const [awayTeamId, setAwayTeamId] = useState(game?.away_team_id || '')
   const [homeScore, setHomeScore] = useState(game?.home_score ?? '')
   const [awayScore, setAwayScore] = useState(game?.away_score ?? '')
+  const [tipTime, setTipTime] = useState(game?.tip_time || '')
+  const [location, setLocation] = useState(game?.location || '')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [newTeamFor, setNewTeamFor] = useState(null) // null | 'home' | 'away'
@@ -416,6 +258,10 @@ function GameForm({ teams, seasons = [], game, onCancel, onSaved, onTeamCreated 
       home_score: homeScore === '' ? null : parseInt(homeScore, 10),
       away_score: awayScore === '' ? null : parseInt(awayScore, 10),
     }
+    // Only send tip time / location when there's something to save (or something to clear),
+    // so saving a game still works before the database has those columns.
+    if (tipTime || game?.tip_time) payload.tip_time = tipTime || null
+    if (location.trim() || game?.location) payload.location = location.trim() || null
     let result
     if (game) {
       result = await supabase.from('games').update(payload).eq('id', game.id).select().single()
@@ -423,6 +269,15 @@ function GameForm({ teams, seasons = [], game, onCancel, onSaved, onTeamCreated 
       result = await supabase.from('games').insert(payload).select().single()
     }
     setSaving(false)
+    if (result.error || !result.data) {
+      const msg = result.error?.message || 'Unknown error'
+      setError(
+        /duplicate|unique/i.test(msg)
+          ? 'That game is already in CourtVision (same date and teams).'
+          : `Couldn't save the game: ${msg}`
+      )
+      return
+    }
     onSaved(result.data)
   }
 
@@ -542,6 +397,25 @@ function GameForm({ teams, seasons = [], game, onCancel, onSaved, onTeamCreated 
 
       {error && <p className="text-alert text-sm sm:col-span-2">{error}</p>}
 
+      <div>
+        <label className="block text-xs uppercase tracking-wide text-chalkdim mb-1.5">Tip-off time (optional)</label>
+        <input
+          type="time"
+          value={tipTime}
+          onChange={(e) => setTipTime(e.target.value)}
+          className="w-full bg-panel2 border border-line rounded-md px-3 py-2 focus:border-red outline-none"
+        />
+      </div>
+      <div>
+        <label className="block text-xs uppercase tracking-wide text-chalkdim mb-1.5">Location (optional)</label>
+        <input
+          value={location}
+          onChange={(e) => setLocation(e.target.value)}
+          placeholder="e.g. Elgin High School gym"
+          className="w-full bg-panel2 border border-line rounded-md px-3 py-2 focus:border-red outline-none"
+        />
+      </div>
+
       <div className="sm:col-span-2 flex justify-end gap-2">
         <button type="button" onClick={onCancel} className="text-sm text-chalkdim hover:text-chalk px-4 py-2">
           Cancel
@@ -607,12 +481,6 @@ function NewTeamInlineForm({
   )
 }
 
-const CHECKLIST_ITEMS = [
-  { key: 'shot_chart_reviewed', label: 'Shot chart reviewed' },
-  { key: 'matchups_set', label: 'Starting 5 matchups set' },
-  { key: 'report_printed', label: 'Scouting report printed' },
-  { key: 'roster_confirmed', label: 'Roster confirmed' },
-]
 
 function PreGameChecklist({ checklist, onToggle }) {
   const items = checklist || {}
@@ -753,7 +621,96 @@ function QuarterScores({ game, onSaved }) {
   )
 }
 
+function TravelLogistics({ game, onSaved }) {
+  const hasExisting = !!(game.travel_departure_time || game.travel_address || game.travel_notes)
+  const [expanded, setExpanded] = useState(hasExisting)
+  const [departureTime, setDepartureTime] = useState(game.travel_departure_time || '')
+  const [address, setAddress] = useState(game.travel_address || '')
+  const [notes, setNotes] = useState(game.travel_notes || '')
+  const [saving, setSaving] = useState(false)
+  const [savedAt, setSavedAt] = useState(null)
+
+  async function save() {
+    setSaving(true)
+    const payload = {
+      travel_departure_time: departureTime || null,
+      travel_address: address || null,
+      travel_notes: notes || null,
+    }
+    await supabase.from('games').update(payload).eq('id', game.id)
+    setSaving(false)
+    setSavedAt(new Date())
+    onSaved(payload)
+  }
+
+  if (!expanded) {
+    return (
+      <button
+        onClick={() => setExpanded(true)}
+        className="text-xs text-chalkdim hover:text-chalk mb-6 print:hidden"
+      >
+        + Add travel logistics
+      </button>
+    )
+  }
+
+  return (
+    <div className="bg-panel border border-line rounded-lg p-4 mb-6 print:hidden">
+      <h3 className="font-display text-sm font-semibold text-chalkdim uppercase tracking-wide mb-3">
+        Travel Logistics
+      </h3>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
+        <div>
+          <label className="block text-xs uppercase tracking-wide text-chalkdim mb-1.5">
+            Departure time
+          </label>
+          <input
+            value={departureTime}
+            onChange={(e) => setDepartureTime(e.target.value)}
+            placeholder="e.g. Bus leaves 4:30 PM"
+            className="w-full bg-panel2 border border-line rounded-md px-3 py-2 text-sm focus:border-red outline-none"
+          />
+        </div>
+        <div>
+          <label className="block text-xs uppercase tracking-wide text-chalkdim mb-1.5">
+            Arrival address
+          </label>
+          <input
+            value={address}
+            onChange={(e) => setAddress(e.target.value)}
+            placeholder="Gym address"
+            className="w-full bg-panel2 border border-line rounded-md px-3 py-2 text-sm focus:border-red outline-none"
+          />
+        </div>
+      </div>
+      <label className="block text-xs uppercase tracking-wide text-chalkdim mb-1.5">
+        Notes
+      </label>
+      <textarea
+        value={notes}
+        onChange={(e) => setNotes(e.target.value)}
+        rows={2}
+        placeholder="Bus number, parking, meal stop, uniform reminders…"
+        className="w-full bg-panel2 border border-line rounded-md px-3 py-2 text-sm focus:border-red outline-none resize-y mb-3"
+      />
+      <div className="flex items-center gap-3">
+        <button
+          onClick={save}
+          disabled={saving}
+          className="bg-red text-white font-semibold text-xs rounded-md px-4 py-1.5 hover:bg-red/90 disabled:opacity-60"
+        >
+          {saving ? 'Saving…' : 'Save travel logistics'}
+        </button>
+        {savedAt && !saving && (
+          <span className="text-xs text-chalkdim">Saved {savedAt.toLocaleTimeString()}</span>
+        )}
+      </div>
+    </div>
+  )
+}
+
 function GameDetail({ game: initialGame, onBack }) {
+  usePageTitle(`${initialGame.away_team?.name || 'Away'} @ ${initialGame.home_team?.name || 'Home'} · ${initialGame.game_date}`)
   const [game, setGame] = useState(initialGame)
   const [homeRoster, setHomeRoster] = useState([])
   const [awayRoster, setAwayRoster] = useState([])
@@ -762,6 +719,7 @@ function GameDetail({ game: initialGame, onBack }) {
   const [savingIds, setSavingIds] = useState({})
   const [showEditGame, setShowEditGame] = useState(false)
   const [deletingGame, setDeletingGame] = useState(false)
+  const [saveError, setSaveError] = useState('')
 
   async function deleteGame() {
     const label = `${game.away_team?.name || 'Away'} @ ${game.home_team?.name || 'Home'} (${game.game_date})`
@@ -770,8 +728,12 @@ function GameDetail({ game: initialGame, onBack }) {
     )
     if (!confirmed) return
     setDeletingGame(true)
-    await supabase.from('games').delete().eq('id', game.id)
+    const { error } = await supabase.from('games').delete().eq('id', game.id)
     setDeletingGame(false)
+    if (error) {
+      setSaveError(`Couldn't delete the game: ${error.message}`)
+      return
+    }
     onBack()
   }
 
@@ -779,18 +741,26 @@ function GameDetail({ game: initialGame, onBack }) {
     const current = game.checklist || {}
     const updated = { ...current, [key]: !current[key] }
     setGame((g) => ({ ...g, checklist: updated }))
-    await supabase.from('games').update({ checklist: updated }).eq('id', game.id)
+    const { error } = await supabase.from('games').update({ checklist: updated }).eq('id', game.id)
+    if (error) {
+      setGame((g) => ({ ...g, checklist: current }))
+      setSaveError(`Couldn't save the checklist: ${error.message}`)
+    }
   }
 
   async function loadData() {
     setLoading(true)
-    const [{ data: home }, { data: away }, { data: stats }] = await Promise.all([
+    const [{ data: home, error: e1 }, { data: away, error: e2 }, { data: stats, error: e3 }] = await Promise.all([
       supabase.from('players').select('*').eq('team_id', game.home_team_id).order('jersey_number'),
       supabase.from('players').select('*').eq('team_id', game.away_team_id).order('jersey_number'),
       supabase.from('player_game_stats').select('*').eq('game_id', game.id),
     ])
-    setHomeRoster(home || [])
-    setAwayRoster(away || [])
+    if (e1 || e2 || e3) setSaveError(`Couldn't load this game's data: ${(e1 || e2 || e3).message}`)
+    // Box scores match players by jersey number, so only use the roster for THIS
+    // game's season (otherwise last year's #23 would receive this year's #23's stats).
+    const gameSeason = game.season || guessSeason(game.game_date)
+    setHomeRoster(rosterForSeason(home || [], gameSeason))
+    setAwayRoster(rosterForSeason(away || [], gameSeason))
     const map = {}
     ;(stats || []).forEach((s) => {
       map[s.player_id] = s
@@ -820,69 +790,13 @@ function GameDetail({ game: initialGame, onBack }) {
     STAT_FIELDS.forEach((f) => {
       payload[f.key] = row[f.key] === '' || row[f.key] == null ? 0 : row[f.key]
     })
-    await supabase.from('player_game_stats').upsert(payload, { onConflict: 'game_id,player_id' })
+    const { error } = await supabase.from('player_game_stats').upsert(payload, { onConflict: 'game_id,player_id' })
+    if (error) setSaveError(`Couldn't save that player's stats: ${error.message}`)
+    else setSaveError('')
     setSavingIds((p) => ({ ...p, [playerId]: false }))
   }
 
-  async function saveStatsForPlayer(playerId, stats) {
-    const payload = { game_id: game.id, player_id: playerId }
-    STAT_FIELDS.forEach((f) => {
-      payload[f.key] = stats[f.key] ?? 0
-    })
-    await supabase.from('player_game_stats').upsert(payload, { onConflict: 'game_id,player_id' })
-    setStatsByPlayer((prev) => ({ ...prev, [playerId]: payload }))
-  }
-
-  const [unmatched, setUnmatched] = useState({ home: [], away: [] })
-  const [newNames, setNewNames] = useState({})
-  const [importing, setImporting] = useState({})
-  const [importError, setImportError] = useState({})
-
-  async function handleImportFile(file, side, roster, teamId) {
-    setImporting((p) => ({ ...p, [side]: true }))
-    setImportError((p) => ({ ...p, [side]: null }))
-    const text = await file.text()
-    const { format, rows } = parseBoxScoreFile(text)
-
-    if (format === 'unknown') {
-      setImportError((p) => ({ ...p, [side]: "Couldn't recognize this file's format." }))
-      setImporting((p) => ({ ...p, [side]: false }))
-      return
-    }
-
-    const stillUnmatched = []
-    for (const row of rows) {
-      const player = roster.find((p) => p.jersey_number === row.jersey)
-      if (player) {
-        await saveStatsForPlayer(player.id, row.stats)
-      } else {
-        stillUnmatched.push(row)
-      }
-    }
-    setUnmatched((p) => ({ ...p, [side]: stillUnmatched }))
-    setNewNames((prev) => {
-      const next = { ...prev }
-      stillUnmatched.forEach((row) => {
-        if (row.suggestedName) next[`${side}-${row.jersey}`] = row.suggestedName
-      })
-      return next
-    })
-    setImporting((p) => ({ ...p, [side]: false }))
-  }
-
-  async function addUnmatchedPlayer(side, teamId, row, setRoster) {
-    const name = newNames[`${side}-${row.jersey}`]
-    if (!name) return
-    const { data } = await supabase
-      .from('players')
-      .insert({ team_id: teamId, name, jersey_number: row.jersey })
-      .select()
-      .single()
-    if (!data) return
-    setRoster((prev) => [...prev, data].sort((a, b) => (a.jersey_number ?? 0) - (b.jersey_number ?? 0)))
-    await saveStatsForPlayer(data.id, row.stats)
-    setUnmatched((p) => ({ ...p, [side]: p[side].filter((r) => r.jersey !== row.jersey) }))
-  }
+  const [importRequest, setImportRequest] = useState(null) // a team's own import button hands its file here
 
   const [clearing, setClearing] = useState({})
 
@@ -894,14 +808,21 @@ function GameDetail({ game: initialGame, onBack }) {
     if (!confirmed) return
     setClearing((p) => ({ ...p, [side]: true }))
     const playerIds = roster.map((p) => p.id)
-    await supabase.from('player_game_stats').delete().eq('game_id', game.id).in('player_id', playerIds)
+    const { error: clearError } = await supabase
+      .from('player_game_stats')
+      .delete()
+      .eq('game_id', game.id)
+      .in('player_id', playerIds)
+    if (clearError) {
+      setSaveError(`Couldn't clear stats: ${clearError.message}`)
+      setClearing((p) => ({ ...p, [side]: false }))
+      return
+    }
     setStatsByPlayer((prev) => {
       const next = { ...prev }
       playerIds.forEach((id) => delete next[id])
       return next
     })
-    setUnmatched((p) => ({ ...p, [side]: [] }))
-    setImportError((p) => ({ ...p, [side]: null }))
     setClearing((p) => ({ ...p, [side]: false }))
   }
 
@@ -916,6 +837,8 @@ function GameDetail({ game: initialGame, onBack }) {
     setShotChartUnmatched((p) => ({ ...p, [side]: [] }))
     setShotChartSaved((p) => ({ ...p, [side]: false }))
     try {
+      // pdf.js is large, so it is only downloaded when you actually import a PDF.
+      const { parseShotChartPdf } = await import('../shotChartParser')
       const { players, debug } = await parseShotChartPdf(file)
 
       if (players.length === 0) {
@@ -931,6 +854,9 @@ function GameDetail({ game: initialGame, onBack }) {
       const dbErrors = []
       let savedCount = 0
 
+      // Build every zone row first, then save them in a few batches instead of
+      // one network round trip per zone.
+      const zoneRows = []
       for (const p of players) {
         const player = roster.find((r) => r.jersey_number === p.jersey)
         if (!player) {
@@ -938,22 +864,22 @@ function GameDetail({ game: initialGame, onBack }) {
           continue
         }
         for (const z of p.zones) {
-          const { error } = await supabase.from('player_shot_zones').upsert(
-            {
-              game_id: game.id,
-              player_id: player.id,
-              zone: z.zoneId,
-              made: z.made,
-              attempted: z.attempted,
-            },
-            { onConflict: 'game_id,player_id,zone' }
-          )
-          if (error) {
-            dbErrors.push(error.message)
-          } else {
-            savedCount += 1
-          }
+          zoneRows.push({
+            game_id: game.id,
+            player_id: player.id,
+            zone: z.zoneId,
+            made: z.made,
+            attempted: z.attempted,
+          })
         }
+      }
+      for (let i = 0; i < zoneRows.length; i += 100) {
+        const batch = zoneRows.slice(i, i + 100)
+        const { error } = await supabase
+          .from('player_shot_zones')
+          .upsert(batch, { onConflict: 'game_id,player_id,zone' })
+        if (error) dbErrors.push(error.message)
+        else savedCount += batch.length
       }
 
       setShotChartUnmatched((p) => ({ ...p, [side]: unmatchedJerseys }))
@@ -962,7 +888,7 @@ function GameDetail({ game: initialGame, onBack }) {
         const uniqueMessages = [...new Set(dbErrors)]
         setShotChartError((p) => ({
           ...p,
-          [side]: `Saved ${savedCount} of ${savedCount + dbErrors.length} zone entries. Errors: ${uniqueMessages.join('; ')}`,
+          [side]: `Saved ${savedCount} of ${zoneRows.length} zone entries. Errors: ${uniqueMessages.join('; ')}`,
         }))
       } else if (savedCount === 0) {
         setShotChartError((p) => ({
@@ -983,6 +909,15 @@ function GameDetail({ game: initialGame, onBack }) {
       <button onClick={onBack} className="text-sm text-chalkdim hover:text-chalk mb-4">
         ← All games
       </button>
+
+      {saveError && (
+        <p className="text-alert text-sm border border-alert/30 bg-alert/10 rounded-md px-3 py-2 mb-4 flex items-start justify-between gap-3">
+          <span>{saveError}</span>
+          <button onClick={() => setSaveError('')} className="text-xs underline shrink-0">
+            Dismiss
+          </button>
+        </p>
+      )}
 
       {showEditGame ? (
         <div className="mb-6">
@@ -1007,6 +942,8 @@ function GameDetail({ game: initialGame, onBack }) {
             </h1>
             <p className="text-chalkdim text-sm flex items-center gap-2">
               {game.game_date}
+              {game.tip_time && <span>· {formatTime(game.tip_time)}</span>}
+              {game.location && <span>· {game.location}</span>}
               {game.season && (
                 <span className="text-[10px] uppercase tracking-wide text-chalkdim border border-line rounded-full px-2 py-0.5">
                   {game.season}
@@ -1015,6 +952,12 @@ function GameDetail({ game: initialGame, onBack }) {
             </p>
           </div>
           <div className="flex gap-2 shrink-0">
+            <Link
+              to={`/live/${game.id}`}
+              className="bg-red text-white font-semibold text-sm rounded-md px-4 py-2 hover:bg-red/90"
+            >
+              Live tracker
+            </Link>
             <button
               onClick={() => setShowEditGame(true)}
               className="bg-panel2 border border-line text-chalk font-medium text-sm rounded-md px-4 py-2 hover:border-red"
@@ -1032,6 +975,13 @@ function GameDetail({ game: initialGame, onBack }) {
         </div>
       )}
 
+      {!showEditGame && (
+        <TravelLogistics
+          game={game}
+          onSaved={(updates) => setGame((g) => ({ ...g, ...updates }))}
+        />
+      )}
+
       {!showEditGame && <PreGameChecklist checklist={game.checklist} onToggle={toggleChecklistItem} />}
 
       {!showEditGame && (
@@ -1045,9 +995,20 @@ function GameDetail({ game: initialGame, onBack }) {
         <p className="text-chalkdim">Loading…</p>
       ) : (
         <>
+          <BoxScoreImport
+            game={game}
+            homeRoster={homeRoster}
+            awayRoster={awayRoster}
+            setHomeRoster={setHomeRoster}
+            setAwayRoster={setAwayRoster}
+            statsByPlayer={statsByPlayer}
+            setStatsByPlayer={setStatsByPlayer}
+            request={importRequest}
+            onError={setSaveError}
+            onSaved={() => setSaveError('')}
+          />
           <RosterTable
             roster={awayRoster}
-            setRoster={setAwayRoster}
             teamId={game.away_team_id}
             side="away"
             label={game.away_team?.name}
@@ -1055,13 +1016,7 @@ function GameDetail({ game: initialGame, onBack }) {
             updateField={updateField}
             saveRow={saveRow}
             savingIds={savingIds}
-            unmatched={unmatched}
-            importing={importing}
-            newNames={newNames}
-            setNewNames={setNewNames}
-            handleImportFile={handleImportFile}
-            addUnmatchedPlayer={addUnmatchedPlayer}
-            importError={importError}
+            onPickBoxScore={(files) => setImportRequest({ id: Date.now(), files, side: 'away' })}
             onClearStats={() => clearStatsForSide('away', awayRoster, game.away_team?.name)}
             clearing={clearing}
             onImportShotChart={(file) => handleShotChartImport(file, 'away', awayRoster)}
@@ -1072,7 +1027,6 @@ function GameDetail({ game: initialGame, onBack }) {
           />
           <RosterTable
             roster={homeRoster}
-            setRoster={setHomeRoster}
             teamId={game.home_team_id}
             side="home"
             label={game.home_team?.name}
@@ -1080,13 +1034,7 @@ function GameDetail({ game: initialGame, onBack }) {
             updateField={updateField}
             saveRow={saveRow}
             savingIds={savingIds}
-            unmatched={unmatched}
-            importing={importing}
-            newNames={newNames}
-            setNewNames={setNewNames}
-            handleImportFile={handleImportFile}
-            addUnmatchedPlayer={addUnmatchedPlayer}
-            importError={importError}
+            onPickBoxScore={(files) => setImportRequest({ id: Date.now(), files, side: 'home' })}
             onClearStats={() => clearStatsForSide('home', homeRoster, game.home_team?.name)}
             clearing={clearing}
             onImportShotChart={(file) => handleShotChartImport(file, 'home', homeRoster)}
@@ -1103,7 +1051,6 @@ function GameDetail({ game: initialGame, onBack }) {
 
 function RosterTable({
   roster,
-  setRoster,
   teamId,
   side,
   label,
@@ -1111,13 +1058,7 @@ function RosterTable({
   updateField,
   saveRow,
   savingIds,
-  unmatched,
-  importing,
-  newNames,
-  setNewNames,
-  handleImportFile,
-  addUnmatchedPlayer,
-  importError,
+  onPickBoxScore,
   onClearStats,
   clearing,
   onImportShotChart,
@@ -1128,8 +1069,6 @@ function RosterTable({
 }) {
   const fileInputId = `box-score-import-${side}`
   const shotChartInputId = `shot-chart-import-${side}`
-  const unmatchedRows = unmatched[side] || []
-  const error = importError?.[side]
   const hasAnyStats = roster.some((p) => statsByPlayer[p.id])
   const shotChartUnmatchedJerseys = shotChartUnmatched?.[side] || []
 
@@ -1153,7 +1092,7 @@ function RosterTable({
             htmlFor={fileInputId}
             className="text-xs bg-panel2 border border-line hover:border-red text-chalk rounded-md px-3 py-1.5 cursor-pointer"
           >
-            {importing[side] ? 'Importing…' : 'Import box score file'}
+            Import box score file
           </label>
           <label
             htmlFor={shotChartInputId}
@@ -1179,16 +1118,12 @@ function RosterTable({
           accept=".txt,.csv,text/plain,text/csv"
           className="hidden"
           onChange={(e) => {
-            const file = e.target.files?.[0]
-            if (file) handleImportFile(file, side, roster, teamId)
+            const files = Array.from(e.target.files || [])
+            if (files.length > 0) onPickBoxScore(files)
             e.target.value = ''
           }}
         />
       </div>
-
-      {error && (
-        <p className="text-alert text-xs mb-3">{error}</p>
-      )}
 
       {shotChartError?.[side] && (
         <p className="text-alert text-xs mb-3">{shotChartError[side]}</p>
@@ -1205,33 +1140,6 @@ function RosterTable({
             </>
           )}
         </p>
-      )}
-
-      {unmatchedRows.length > 0 && (
-        <div className="bg-panel2 border border-red/40 rounded-lg p-4 mb-3 space-y-2">
-          <p className="text-xs text-chalkdim">
-            These jersey numbers from the file don't match anyone on this roster yet. Confirm or edit the name, then add the player and save their stats:
-          </p>
-          {unmatchedRows.map((row) => (
-            <div key={row.jersey} className="flex items-center gap-2">
-              <span className="stat-figure text-sm w-10 shrink-0">#{row.jersey}</span>
-              <input
-                placeholder="Player name"
-                value={newNames[`${side}-${row.jersey}`] || ''}
-                onChange={(e) =>
-                  setNewNames((p) => ({ ...p, [`${side}-${row.jersey}`]: e.target.value }))
-                }
-                className="flex-1 bg-panel border border-line rounded-md px-3 py-1.5 text-sm focus:border-red outline-none"
-              />
-              <button
-                onClick={() => addUnmatchedPlayer(side, teamId, row, setRoster)}
-                className="text-xs bg-red text-white font-semibold rounded-md px-3 py-1.5 hover:bg-red/90"
-              >
-                Add & save
-              </button>
-            </div>
-          ))}
-        </div>
       )}
 
       <div className="bg-panel border border-line rounded-lg overflow-x-auto">
