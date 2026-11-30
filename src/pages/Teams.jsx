@@ -1,11 +1,18 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
+import { useNavigate, useParams, Link } from 'react-router-dom'
 import { supabase } from '../supabaseClient'
+import { usePageTitle } from '../lib/usePageTitle'
+import { useUnsavedGuard } from '../lib/useUnsavedGuard'
 import ScoutingReport from './ScoutingReport'
 import PlayerDevelopment from './PlayerDevelopment'
 import AdditionalStats from './AdditionalStats'
 import TeamSchedule from './TeamSchedule'
 import TeamShotCharts from './TeamShotCharts'
 import { useCurrentSeason } from '../useCurrentSeason'
+import { guessSeason, seasonOf, todayLocalISO, previousSeason } from '../lib/dates'
+import { rosterForSeason, duplicateJerseys } from '../lib/roster'
+import { fetchAll } from '../lib/db'
+import RosterPaste from '../components/RosterPaste'
 
 const MATCHUP_SLOTS = 5
 
@@ -23,28 +30,40 @@ function normalizeMatchupPlan(raw) {
   return base.map((slot, i) => ({ ...slot, ...(raw[i] || {}) }))
 }
 
-// Same rule the Games screen uses to label a season (July onward starts a new one).
-function guessSeason(dateStr) {
-  if (!dateStr) return ''
-  const [year, month] = dateStr.split('-').map(Number)
-  if (month >= 7) return `${year}-${String(year + 1).slice(2)}`
-  return `${year - 1}-${String(year).slice(2)}`
+// Tab names as they appear in the address bar.
+const TAB_SLUGS = {
+  roster: 'roster',
+  schedule: 'schedule',
+  scouting: 'scouting-report',
+  shotcharts: 'shot-charts',
+  additional: 'tendencies',
 }
+const SLUG_TO_TAB = Object.fromEntries(Object.entries(TAB_SLUGS).map(([key, slug]) => [slug, key]))
+const TAB_LABELS = { roster: 'Roster', schedule: 'Schedule', scouting: 'Scouting Report', shotcharts: 'Shot Charts', additional: 'Tendencies' }
 
 export default function Teams() {
+  const navigate = useNavigate()
+  // Addresses: /teams  /teams/<id>  /teams/<id>/<tab>  /teams/<id>/players/<playerId>
+  const parts = (useParams()['*'] || '').split('/').filter(Boolean)
+  const routeTeamId = parts[0] || null
+  const routePlayerId = parts[1] === 'players' ? parts[2] || null : null
+  const routeTab = routeTeamId && parts[1] !== 'players' ? parts[1] || null : null
+  usePageTitle(routeTeamId ? null : 'Teams')
   const [teams, setTeams] = useState([])
   const [gameSeasonsByTeam, setGameSeasonsByTeam] = useState({}) // teamId -> Set of seasons
   const [loading, setLoading] = useState(true)
-  const [selectedTeam, setSelectedTeam] = useState(null)
+  const selectedTeam = routeTeamId ? teams.find((t) => t.id === routeTeamId) || null : null
   const [showNewTeam, setShowNewTeam] = useState(false)
   const { season: currentSeason, loading: seasonLoading } = useCurrentSeason()
   const [seasonFilter, setSeasonFilter] = useState(null)
 
   async function loadTeams() {
     setLoading(true)
-    const [{ data: teamsData }, { data: gamesData }] = await Promise.all([
+    const [{ data: teamsData }, gamesData] = await Promise.all([
       supabase.from('teams').select('*').order('name'),
-      supabase.from('games').select('home_team_id, away_team_id, season, game_date'),
+      fetchAll(() =>
+        supabase.from('games').select('id, home_team_id, away_team_id, season, game_date').order('id')
+      ).catch(() => []),
     ])
     setTeams(teamsData || [])
 
@@ -91,13 +110,27 @@ export default function Teams() {
         })
   const hiddenCount = teams.length - visibleTeams.length
 
-  if (selectedTeam) {
+  if (routeTeamId) {
+    if (loading) return <p className="text-chalkdim">Loading…</p>
+    if (!selectedTeam) {
+      return (
+        <div className="border border-dashed border-line rounded-lg p-10 text-center text-chalkdim">
+          <p className="mb-3">That team wasn't found. It may have been deleted.</p>
+          <Link to="/teams" className="text-sm font-semibold bg-red text-white rounded-md px-4 py-2 hover:bg-red/90">
+            Back to all teams
+          </Link>
+        </div>
+      )
+    }
     return (
       <TeamDetail
+        key={selectedTeam.id}
         team={selectedTeam}
-        onTeamUpdated={(updated) => setSelectedTeam(updated)}
+        routeTab={routeTab}
+        playerId={routePlayerId}
+        onTeamUpdated={(updated) => setTeams((prev) => prev.map((t) => (t.id === updated.id ? updated : t)))}
         onBack={() => {
-          setSelectedTeam(null)
+          navigate('/teams')
           loadTeams()
         }}
       />
@@ -165,7 +198,7 @@ export default function Teams() {
           )}
         </div>
       ) : (
-        <DistrictGroups teams={visibleTeams} onSelect={setSelectedTeam} />
+        <DistrictGroups teams={visibleTeams} onSelect={(t) => navigate(`/teams/${t.id}`)} />
       )}
     </div>
   )
@@ -391,8 +424,16 @@ function TeamForm({ team, onCancel, onSaved }) {
   )
 }
 
-function TeamDetail({ team, onBack, onTeamUpdated }) {
-  const [players, setPlayers] = useState([])
+function TeamDetail({ team, routeTab, playerId, onBack, onTeamUpdated }) {
+  const navigate = useNavigate()
+  const tab = SLUG_TO_TAB[routeTab] || 'roster'
+  const setTab = (key) => navigate(`/teams/${team.id}/${TAB_SLUGS[key]}`)
+  const [playerDirty, setPlayerDirty] = useState(false) // unsaved notes on a player's page
+  const { season: currentSeason, loading: seasonLoading } = useCurrentSeason()
+  const [actionError, setActionError] = useState('')
+  const [allPlayers, setAllPlayers] = useState([]) // every season's players for this team
+  const [rosterSeason, setRosterSeason] = useState(null) // which season's roster is on screen
+  const [assignChoice, setAssignChoice] = useState(null) // which season to give players that have none
   const [loading, setLoading] = useState(true)
   const [showNewPlayer, setShowNewPlayer] = useState(false)
   const [showEditTeam, setShowEditTeam] = useState(false)
@@ -401,7 +442,6 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
   const [name, setName] = useState('')
   const [jersey, setJersey] = useState('')
   const [position, setPosition] = useState('')
-  const [tab, setTab] = useState('roster')
   const [notes, setNotes] = useState(team.scouting_notes || '')
   const [offenseNotes, setOffenseNotes] = useState(team.offense_notes || '')
   const [defenseNotes, setDefenseNotes] = useState(team.defense_notes || '')
@@ -412,18 +452,47 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
   const [savingMatchup, setSavingMatchup] = useState(false)
   const [matchupSavedAt, setMatchupSavedAt] = useState(null)
   const [myTeamRoster, setMyTeamRoster] = useState([])
-  const [selectedPlayer, setSelectedPlayer] = useState(null)
+  const selectedPlayer = playerId ? allPlayers.find((p) => p.id === playerId) || null : null
   const [record, setRecord] = useState(null)
+
+  // Default the roster view to the current season once it's known.
+  useEffect(() => {
+    if (rosterSeason === null && !seasonLoading) {
+      setRosterSeason(currentSeason || guessSeason(todayLocalISO()))
+    }
+  }, [rosterSeason, seasonLoading, currentSeason])
+
+  const players = useMemo(
+    () => (rosterSeason ? allPlayers.filter((p) => p.season === rosterSeason) : []),
+    [allPlayers, rosterSeason]
+  )
+  const unassignedPlayers = useMemo(() => allPlayers.filter((p) => !p.season), [allPlayers])
+  const rosterSeasons = useMemo(
+    () =>
+      [...new Set([...allPlayers.map((p) => p.season), currentSeason, rosterSeason].filter(Boolean))]
+        .sort()
+        .reverse(),
+    [allPlayers, currentSeason, rosterSeason]
+  )
+  const dupJerseys = useMemo(() => duplicateJerseys(players), [players])
+  // Players with no season were added before seasons existed. The safe suggestion is LAST season, not this one.
+  const assignTarget = assignChoice || previousSeason(rosterSeason || '') || rosterSeason
+  const assignSeasons = useMemo(
+    () => [...new Set([...rosterSeasons, previousSeason(rosterSeason || ''), rosterSeason].filter(Boolean))].sort().reverse(),
+    [rosterSeasons, rosterSeason]
+  )
 
   useEffect(() => {
     async function loadRecord() {
       const { data } = await supabase
         .from('games')
-        .select('home_team_id, away_team_id, home_score, away_score')
+        .select('home_team_id, away_team_id, home_score, away_score, season, game_date')
         .or(`home_team_id.eq.${team.id},away_team_id.eq.${team.id}`)
       let wins = 0
       let losses = 0
-      ;(data || []).forEach((g) => {
+      // Record for the current season only (matches the Schedule tab's default),
+      // not every season ever logged.
+      ;(data || []).filter((g) => !currentSeason || seasonOf(g) === currentSeason).forEach((g) => {
         const isHome = g.home_team_id === team.id
         const us = isHome ? g.home_score : g.away_score
         const them = isHome ? g.away_score : g.home_score
@@ -433,12 +502,40 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
       })
       setRecord({ wins, losses })
     }
-    loadRecord()
-  }, [team.id])
+    if (!seasonLoading) loadRecord()
+  }, [team.id, currentSeason, seasonLoading])
+
+  // Unsaved-changes protection: scouting notes only save when you press Save,
+  // so warn before anything that would throw them away.
+  const snapshotOf = (a, b, c, d, plan) => JSON.stringify([a, b, c, d, plan])
+  const [savedSnapshot, setSavedSnapshot] = useState(() =>
+    snapshotOf(
+      team.scouting_notes || '',
+      team.offense_notes || '',
+      team.defense_notes || '',
+      team.keys_to_victory || '',
+      normalizeMatchupPlan(team.matchup_plan)
+    )
+  )
+  const isDirty = snapshotOf(notes, offenseNotes, defenseNotes, keysToVictory, matchupPlan) !== savedSnapshot
+
+  // Warn before leaving this team (or the player's page) with unsaved notes - menu links,
+  // Back buttons, refresh and closing the tab. Switching tabs on the same team is fine.
+  useUnsavedGuard(
+    isDirty || playerDirty,
+    (current, next) => {
+      const leavingTeam = !(next.pathname === `/teams/${team.id}` || next.pathname.startsWith(`/teams/${team.id}/`))
+      const leavingPlayerPage = playerDirty && next.pathname !== current.pathname
+      return (isDirty && leavingTeam) || leavingPlayerPage
+    },
+    'You have unsaved notes. Leave without saving?'
+  )
+  usePageTitle(playerId ? null : `${team.name} · ${TAB_LABELS[tab]}`)
 
   async function saveNotes() {
     setSavingNotes(true)
-    await supabase
+    setActionError('')
+    const { error } = await supabase
       .from('teams')
       .update({
         scouting_notes: notes,
@@ -448,13 +545,30 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
       })
       .eq('id', team.id)
     setSavingNotes(false)
+    if (error) {
+      setActionError(`Couldn't save notes: ${error.message}. Your text is still on screen — try again.`)
+      return
+    }
+    setSavedSnapshot((prev) => {
+      const old = JSON.parse(prev)
+      return snapshotOf(notes, offenseNotes, defenseNotes, keysToVictory, old[4])
+    })
     setSavedAt(new Date())
   }
 
   async function saveMatchupPlan() {
     setSavingMatchup(true)
-    await supabase.from('teams').update({ matchup_plan: matchupPlan }).eq('id', team.id)
+    setActionError('')
+    const { error } = await supabase.from('teams').update({ matchup_plan: matchupPlan }).eq('id', team.id)
     setSavingMatchup(false)
+    if (error) {
+      setActionError(`Couldn't save the matchup plan: ${error.message}. It's still on screen — try again.`)
+      return
+    }
+    setSavedSnapshot((prev) => {
+      const old = JSON.parse(prev)
+      return snapshotOf(old[0], old[1], old[2], old[3], matchupPlan)
+    })
     setMatchupSavedAt(new Date())
   }
 
@@ -476,10 +590,10 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
         .select('*')
         .eq('team_id', myTeam.id)
         .order('jersey_number')
-      setMyTeamRoster(roster || [])
+      setMyTeamRoster(rosterForSeason(roster || [], currentSeason || guessSeason(todayLocalISO())))
     }
-    loadMyRoster()
-  }, [team.id, team.is_my_team])
+    if (!seasonLoading) loadMyRoster()
+  }, [team.id, team.is_my_team, currentSeason, seasonLoading])
 
   async function loadPlayers() {
     setLoading(true)
@@ -488,7 +602,7 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
       .select('*')
       .eq('team_id', team.id)
       .order('jersey_number')
-    setPlayers(data || [])
+    setAllPlayers(data || [])
     setLoading(false)
   }
 
@@ -498,12 +612,17 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
 
   async function addPlayer(e) {
     e.preventDefault()
-    await supabase.from('players').insert({
+    const { error } = await supabase.from('players').insert({
       team_id: team.id,
       name,
       jersey_number: jersey ? parseInt(jersey, 10) : null,
       position: position || null,
+      season: rosterSeason,
     })
+    if (error) {
+      setActionError(`Couldn't add that player: ${error.message}`)
+      return
+    }
     setName('')
     setJersey('')
     setPosition('')
@@ -512,7 +631,17 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
   }
 
   async function removePlayer(id) {
-    await supabase.from('players').delete().eq('id', id)
+    const player = players.find((p) => p.id === id)
+    const label = player ? `${player.jersey_number != null ? '#' + player.jersey_number + ' ' : ''}${player.name}` : 'this player'
+    const confirmed = window.confirm(
+      `Remove ${label}? This also permanently deletes every box score and shot chart entry for them. This can't be undone.`
+    )
+    if (!confirmed) return
+    const { error } = await supabase.from('players').delete().eq('id', id)
+    if (error) {
+      setActionError(`Couldn't remove ${label}: ${error.message}`)
+      return
+    }
     loadPlayers()
   }
 
@@ -540,15 +669,41 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
     loadPlayers()
   }
 
-  if (selectedPlayer) {
+  async function assignUnassigned(season) {
+    setActionError('')
+    const { error } = await supabase
+      .from('players')
+      .update({ season })
+      .eq('team_id', team.id)
+      .is('season', null)
+    if (error) {
+      setActionError(`Couldn't assign players to ${season}: ${error.message}`)
+      return
+    }
+    loadPlayers()
+  }
+
+  if (playerId) {
+    if (loading) return <p className="text-chalkdim">Loading…</p>
+    if (!selectedPlayer) {
+      return (
+        <div className="border border-dashed border-line rounded-lg p-10 text-center text-chalkdim">
+          <p className="mb-3">That player wasn't found on {team.name}. They may have been removed.</p>
+          <Link to={`/teams/${team.id}/roster`} className="text-sm font-semibold bg-red text-white rounded-md px-4 py-2 hover:bg-red/90">
+            Back to the roster
+          </Link>
+        </div>
+      )
+    }
     return (
       <PlayerDevelopment
+        key={selectedPlayer.id}
         player={selectedPlayer}
         team={team}
-        onBack={() => setSelectedPlayer(null)}
+        onBack={() => navigate(`/teams/${team.id}/roster`)}
+        onDirtyChange={setPlayerDirty}
         onPlayerUpdated={(updated) => {
-          setSelectedPlayer(updated)
-          setPlayers((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
+          setAllPlayers((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
         }}
       />
     )
@@ -559,6 +714,12 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
       <button onClick={onBack} className="text-sm text-chalkdim hover:text-chalk mb-4 print:hidden">
         ← All teams
       </button>
+
+      {actionError && (
+        <p className="text-alert text-sm border border-alert/30 bg-alert/10 rounded-md px-3 py-2 mb-4 print:hidden">
+          {actionError}
+        </p>
+      )}
 
       {showEditTeam ? (
         <div className="mb-6">
@@ -644,7 +805,7 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
           onSaveNotes={saveNotes}
           savingNotes={savingNotes}
           savedAt={savedAt}
-          opponentRoster={players}
+          opponentRoster={rosterForSeason(allPlayers, rosterSeason || currentSeason)}
           myTeamRoster={myTeamRoster}
           matchupPlan={matchupPlan}
           setMatchupPlan={setMatchupPlan}
@@ -662,6 +823,79 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
 
       {tab === 'roster' && !showEditTeam && (
         <>
+      <div className="flex flex-wrap items-center gap-3 mb-4 print:hidden">
+        <label className="text-xs uppercase tracking-wide text-chalkdim">Roster for</label>
+        <select
+          value={rosterSeason || ''}
+          onChange={(e) => setRosterSeason(e.target.value)}
+          className="bg-panel2 border border-line rounded-md px-3 py-2 text-sm focus:border-red outline-none"
+        >
+          {rosterSeasons.map((s) => (
+            <option key={s} value={s}>{s}</option>
+          ))}
+        </select>
+        <span className="text-xs text-chalkdim">
+          Each season has its own roster. Last season's players and stats stay under that season.
+        </span>
+      </div>
+
+      {unassignedPlayers.length > 0 && rosterSeason && (
+        <div className="border border-alert/40 bg-alert/10 rounded-lg p-4 mb-4 text-sm print:hidden">
+          <p className="mb-1">
+            {unassignedPlayers.length} player{unassignedPlayers.length === 1 ? '' : 's'} on this team{' '}
+            {unassignedPlayers.length === 1 ? "isn't" : "aren't"} assigned to a season yet:{' '}
+            <span className="text-chalkdim">
+              {unassignedPlayers.slice(0, 8).map((p) => `${p.jersey_number != null ? '#' + p.jersey_number + ' ' : ''}${p.name}`).join(', ')}
+              {unassignedPlayers.length > 8 ? '…' : ''}
+            </span>
+          </p>
+          <p className="text-xs text-chalkdim mb-2">
+            {unassignedPlayers.length === 1 ? 'They were' : 'They were'} added before seasons existed, so {unassignedPlayers.length === 1 ? 'this player' : 'they'} won't show on any
+            season's roster, bench or lineup until you choose a season. {unassignedPlayers.length === 1 ? "That's" : "They're"} most likely from a previous season, so last season is suggested.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="text-xs text-chalkdim" htmlFor="assign-season">Assign to</label>
+            <select
+              id="assign-season"
+              aria-label="Season to assign them to"
+              value={assignTarget}
+              onChange={(e) => setAssignChoice(e.target.value)}
+              className="bg-panel2 border border-line rounded-md px-2 py-1.5 text-xs focus:border-red outline-none"
+            >
+              {assignSeasons.map((x) => (
+                <option key={x} value={x}>{x}</option>
+              ))}
+            </select>
+            <button
+              onClick={() => assignUnassigned(assignTarget)}
+              className="text-xs font-semibold bg-red text-white rounded-md px-3 py-1.5 hover:bg-red/90"
+            >
+              Assign {unassignedPlayers.length === 1 ? 'it' : 'them'} to {assignTarget}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {rosterSeason && (
+        <RosterRollover
+          team={team}
+          allPlayers={allPlayers}
+          targetSeason={rosterSeason}
+          onDone={loadPlayers}
+          onError={setActionError}
+        />
+      )}
+
+      {rosterSeason && (
+        <RosterPaste
+          team={team}
+          season={rosterSeason}
+          existing={players}
+          onDone={() => loadPlayers()}
+          onError={setActionError}
+        />
+      )}
+
       {showNewPlayer && (
         <form
           onSubmit={addPlayer}
@@ -716,7 +950,7 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
         <p className="text-chalkdim">Loading…</p>
       ) : players.length === 0 ? (
         <div className="border border-dashed border-line rounded-lg p-10 text-center text-chalkdim">
-          No players on this roster yet.
+          No players on the {rosterSeason} roster yet.
         </div>
       ) : (
         <div className="bg-panel border border-line rounded-lg overflow-hidden">
@@ -782,10 +1016,15 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
                   </tr>
                 ) : (
                   <tr key={p.id} className="border-b border-line last:border-0">
-                    <td className="px-4 py-3 stat-figure text-chalkdim">{p.jersey_number ?? '—'}</td>
+                    <td
+                      className={`px-4 py-3 stat-figure ${dupJerseys.has(p.jersey_number) ? 'text-alert font-semibold' : 'text-chalkdim'}`}
+                      title={dupJerseys.has(p.jersey_number) ? 'Two players on this roster have this number. Box scores match by number, so fix one.' : undefined}
+                    >
+                      {p.jersey_number ?? '—'}
+                    </td>
                     <td className="px-4 py-3 font-medium">
                       <button
-                        onClick={() => setSelectedPlayer(p)}
+                        onClick={() => navigate(`/teams/${team.id}/players/${p.id}`)}
                         className="hover:text-red text-left"
                       >
                         {p.name}
@@ -795,7 +1034,7 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
                     <td className="px-4 py-3 text-chalkdim stat-figure">{p.height ?? '—'}</td>
                     <td className="px-4 py-3 text-right whitespace-nowrap">
                       <button
-                        onClick={() => setSelectedPlayer(p)}
+                        onClick={() => navigate(`/teams/${team.id}/players/${p.id}`)}
                         className="text-xs text-chalkdim hover:text-red mr-3"
                       >
                         Dev Report
@@ -822,6 +1061,139 @@ function TeamDetail({ team, onBack, onTeamUpdated }) {
       )}
         </>
       )}
+    </div>
+  )
+}
+
+
+// Copies returning players from an earlier season into a new season's roster as NEW
+// rows, so the old season's players and stats are untouched.
+function RosterRollover({ team, allPlayers, targetSeason, onDone, onError }) {
+  const sources = [...new Set(allPlayers.map((p) => p.season).filter((x) => x && x !== targetSeason))]
+    .sort()
+    .reverse()
+  const [open, setOpen] = useState(false)
+  const [from, setFrom] = useState('')
+  const [picked, setPicked] = useState({})
+  const [busy, setBusy] = useState(false)
+
+  const sourcePlayers = allPlayers.filter((p) => p.season === from)
+  const existingNames = new Set(
+    allPlayers.filter((p) => p.season === targetSeason).map((p) => (p.name || '').trim().toLowerCase())
+  )
+
+  function openPanel() {
+    const first = sources[0] || ''
+    setFrom(first)
+    setPicked({}) // nobody is ticked to start, so nothing carries over by accident
+    setOpen(true)
+  }
+
+  function changeFrom(season) {
+    setFrom(season)
+    setPicked({})
+  }
+
+  function selectAll() {
+    const next = {}
+    sourcePlayers.forEach((p) => {
+      next[p.id] = !existingNames.has((p.name || '').trim().toLowerCase())
+    })
+    setPicked(next)
+  }
+
+  if (sources.length === 0) return null
+
+  const chosen = sourcePlayers.filter((p) => picked[p.id])
+
+  async function copy() {
+    if (chosen.length === 0) return
+    setBusy(true)
+    const rows = chosen.map((p) => ({
+      team_id: team.id,
+      name: p.name,
+      jersey_number: p.jersey_number,
+      position: p.position,
+      height: p.height,
+      growth_notes: p.growth_notes || null, // the offseason plan carries forward; strengths/weaknesses start fresh
+      season: targetSeason,
+    }))
+    const { error } = await supabase.from('players').insert(rows)
+    setBusy(false)
+    if (error) {
+      onError(`Couldn't copy players: ${error.message}`)
+      return
+    }
+    setOpen(false)
+    onDone()
+  }
+
+  if (!open) {
+    return (
+      <div className="mb-4 print:hidden">
+        <button
+          onClick={openPanel}
+          className="text-xs font-semibold bg-panel2 border border-line rounded-md px-3 py-2 hover:border-red"
+        >
+          Copy returning players into {targetSeason}…
+        </button>
+      </div>
+    )
+  }
+
+  return (
+    <div className="bg-panel border border-line rounded-lg p-4 mb-4 print:hidden">
+      <div className="flex flex-wrap items-center gap-3 mb-3">
+        <p className="font-medium text-sm">Copy players into {targetSeason} from</p>
+        <select
+          value={from}
+          onChange={(e) => changeFrom(e.target.value)}
+          className="bg-panel2 border border-line rounded-md px-2 py-1.5 text-sm focus:border-red outline-none"
+        >
+          {sources.map((s) => (
+            <option key={s} value={s}>{s}</option>
+          ))}
+        </select>
+      </div>
+      <p className="text-xs text-chalkdim mb-3">
+        Tick the players who are returning. Nobody is ticked to start, so nothing carries over by accident. Graduated players stay in {from} with their stats. Jersey
+        numbers are copied too — change any that are different this year. Each player's "Expected Growth"
+        notes come along; strengths and weaknesses start fresh.
+      </p>
+      <div className="flex gap-2 mb-2">
+        <button onClick={selectAll} className="text-xs bg-panel2 border border-line rounded-md px-2.5 py-1 hover:border-red">Select all</button>
+        <button onClick={() => setPicked({})} className="text-xs bg-panel2 border border-line rounded-md px-2.5 py-1 hover:border-red">Clear</button>
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 mb-4">
+        {sourcePlayers.map((p) => {
+          const already = existingNames.has((p.name || '').trim().toLowerCase())
+          return (
+            <label key={p.id} className={`flex items-center gap-2 text-sm ${already ? 'opacity-50' : ''}`}>
+              <input
+                type="checkbox"
+                checked={!!picked[p.id]}
+                disabled={already}
+                onChange={(e) => setPicked((prev) => ({ ...prev, [p.id]: e.target.checked }))}
+              />
+              <span className="stat-figure text-chalkdim w-8">{p.jersey_number ?? '—'}</span>
+              <span>{p.name}</span>
+              {already && <span className="text-xs text-chalkdim">(already on {targetSeason})</span>}
+            </label>
+          )
+        })}
+      </div>
+      <div className="flex gap-2">
+        <button
+          onClick={copy}
+          disabled={busy || chosen.length === 0}
+          className="text-xs font-semibold bg-red text-white rounded-md px-3 py-1.5 hover:bg-red/90 disabled:opacity-60"
+        >
+          {busy ? 'Copying…' : `Copy ${chosen.length} player${chosen.length === 1 ? '' : 's'}`}
+        </button>
+        <button onClick={() => setOpen(false)} className="text-xs text-chalkdim hover:text-chalk px-3 py-1.5">
+          Cancel
+        </button>
+      </div>
     </div>
   )
 }
