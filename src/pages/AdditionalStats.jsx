@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react'
 import { supabase } from '../supabaseClient'
 import { useCurrentSeason } from '../useCurrentSeason'
 import { useShotZoneData } from './ShotChart'
+import { fetchIn } from '../lib/db'
+import { computeTendencySummary } from '../lib/teamStats'
 import { generateTeamInsights, TEAM_METHODOLOGY } from '../basketballInsights'
 
 export default function AdditionalStats({ team }) {
@@ -9,7 +11,7 @@ export default function AdditionalStats({ team }) {
   const [statsRows, setStatsRows] = useState([])
   const { season: currentSeason, loading: seasonLoading } = useCurrentSeason()
   const [seasonFilter, setSeasonFilter] = useState(null)
-  const { loading: shotLoading, aggregated: shotAgg } = useShotZoneData(team)
+  const { loading: shotLoading, aggregated: shotAgg } = useShotZoneData(team, seasonFilter)
 
   useEffect(() => {
     async function load() {
@@ -17,12 +19,12 @@ export default function AdditionalStats({ team }) {
       const { data: players } = await supabase.from('players').select('id').eq('team_id', team.id)
       const playerIds = (players || []).map((p) => p.id)
       let rows = []
-      if (playerIds.length > 0) {
-        const { data } = await supabase
-          .from('player_game_stats')
-          .select('*, game:game_id(id, season)')
-          .in('player_id', playerIds)
-        rows = data || []
+      try {
+        if (playerIds.length > 0) {
+          rows = await fetchIn('player_game_stats', '*, game:game_id(id, season)', 'player_id', playerIds, { chunk: 40 })
+        }
+      } catch (err) {
+        console.error('Stats load failed', err)
       }
       setStatsRows(rows)
       setLoading(false)
@@ -41,30 +43,13 @@ export default function AdditionalStats({ team }) {
     [statsRows]
   )
 
-  const teamSummary = useMemo(() => {
-    const filtered =
-      !seasonFilter || seasonFilter === 'all' ? statsRows : statsRows.filter((r) => r.game?.season === seasonFilter)
-    const games = new Set(filtered.map((r) => r.game_id)).size
-    const totals = filtered.reduce(
-      (acc, r) => {
-        acc.totalRebounds += r.rebounds || 0
-        acc.totalOreb += r.oreb || 0
-        acc.totalAssists += r.assists || 0
-        acc.totalTurnovers += r.turnovers || 0
-        acc.totalFtMade += r.ft_made || 0
-        acc.totalFta += r.ft_att || 0
-        acc.totalFga += (r.two_att || 0) + (r.three_att || 0)
-        acc.totalThreeMade += r.three_made || 0
-        acc.totalThreeAtt += r.three_att || 0
-        return acc
-      },
-      {
-        totalRebounds: 0, totalOreb: 0, totalAssists: 0, totalTurnovers: 0,
-        totalFtMade: 0, totalFta: 0, totalFga: 0, totalThreeMade: 0, totalThreeAtt: 0,
-      }
-    )
-    return { games, ...totals }
-  }, [statsRows, seasonFilter])
+  const teamSummary = useMemo(
+    () =>
+      computeTendencySummary(
+        !seasonFilter || seasonFilter === 'all' ? statsRows : statsRows.filter((r) => r.game?.season === seasonFilter)
+      ),
+    [statsRows, seasonFilter]
+  )
 
   const { strengths, weaknesses } = useMemo(
     () => generateTeamInsights(teamSummary, shotAgg),

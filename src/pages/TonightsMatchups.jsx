@@ -1,14 +1,10 @@
+import { usePageTitle } from '../lib/usePageTitle'
 import { useEffect, useState } from 'react'
 import { supabase } from '../supabaseClient'
-
-function todayLocalISO() {
-  const d = new Date()
-  const offset = d.getTimezoneOffset()
-  const local = new Date(d.getTime() - offset * 60000)
-  return local.toISOString().slice(0, 10)
-}
+import { todayLocalISO, formatTime } from '../lib/dates'
 
 export default function TonightsMatchups() {
+  usePageTitle("Tonight's Matchups")
   const [date, setDate] = useState(todayLocalISO())
   const [games, setGames] = useState([])
   const [loading, setLoading] = useState(true)
@@ -21,7 +17,10 @@ export default function TonightsMatchups() {
         .select('*, home_team:home_team_id(id,name,color), away_team:away_team_id(id,name,color)')
         .eq('game_date', date)
         .order('created_at')
-      setGames(data || [])
+      // earliest tip-off first; games without a time keep their entry order
+      setGames(
+        [...(data || [])].sort((a, b) => (a.tip_time || '99:99').localeCompare(b.tip_time || '99:99'))
+      )
       setLoading(false)
     }
     load()
@@ -69,6 +68,11 @@ export default function TonightsMatchups() {
                   style={{ backgroundColor: g.home_team?.color || '#E31B23' }}
                 />
                 <span className="font-medium">{g.home_team?.name}</span>
+                {(g.tip_time || g.location) && (
+                  <span className="text-xs text-chalkdim ml-2">
+                    {[formatTime(g.tip_time), g.location].filter(Boolean).join(' · ')}
+                  </span>
+                )}
               </div>
               {g.home_score != null && g.away_score != null ? (
                 <span className="stat-figure font-display text-xl font-bold">

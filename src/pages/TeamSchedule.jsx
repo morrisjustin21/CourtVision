@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { supabase } from '../supabaseClient'
 import { useCurrentSeason } from '../useCurrentSeason'
+import { formatTime } from '../lib/dates'
 
 // Same rule the Games screen uses to label a season (July onward starts a new one).
 function guessSeason(dateStr) {
@@ -117,6 +118,11 @@ export default function TeamSchedule({ team }) {
                     style={{ backgroundColor: opponent?.color || '#E31B23' }}
                   />
                   <span className="font-medium">{opponent?.name || 'Unknown'}</span>
+                  {!played && (g.tip_time || g.location) && (
+                    <span className="text-xs text-chalkdim ml-2">
+                      {[formatTime(g.tip_time), g.location].filter(Boolean).join(' · ')}
+                    </span>
+                  )}
                 </div>
                 {played ? (
                   <div className="flex items-center gap-2">

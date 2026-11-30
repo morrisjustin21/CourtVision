@@ -1,6 +1,8 @@
+import { usePageTitle } from '../lib/usePageTitle'
 import { useEffect, useMemo, useState } from 'react'
 import { supabase } from '../supabaseClient'
 import { useCurrentSeason } from '../useCurrentSeason'
+import { fetchAll } from '../lib/db'
 
 const SORTABLE = [
   { key: 'ppg', label: 'PPG' },
@@ -18,8 +20,10 @@ const MIN_GAMES_OPTIONS = [
 ]
 
 export default function Leaders() {
+  usePageTitle("League Leaders")
   const [rawRows, setRawRows] = useState([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
   const [sortKey, setSortKey] = useState('ppg')
   const [seasonFilter, setSeasonFilter] = useState(null)
   const [districtFilter, setDistrictFilter] = useState('all')
@@ -29,13 +33,21 @@ export default function Leaders() {
   useEffect(() => {
     async function load() {
       setLoading(true)
-      const { data } = await supabase
-        .from('player_game_stats')
-        .select(
-          '*, player:player_id(id,name,jersey_number,team:team_id(id,name,color,district)), game:game_id(id,season)'
+      try {
+        const data = await fetchAll(() =>
+          supabase
+            .from('player_game_stats')
+            .select(
+              '*, player:player_id(id,name,jersey_number,team:team_id(id,name,color,district)), game:game_id(id,season)'
+            )
+            .order('id')
         )
+        setRawRows(data)
+        setLoadError('')
+      } catch (err) {
+        setLoadError(`Couldn't load stats: ${err.message || err}`)
+      }
       setLoading(false)
-      setRawRows(data || [])
     }
     load()
   }, [])
@@ -117,6 +129,9 @@ export default function Leaders() {
 
   return (
     <div>
+      {loadError && (
+        <p className="text-alert text-sm border border-alert/30 bg-alert/10 rounded-md px-3 py-2 mb-4">{loadError}</p>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
         <h1 className="font-display text-4xl font-bold">League Leaders</h1>
         <div className="flex flex-wrap items-center gap-2">

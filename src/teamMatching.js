@@ -46,4 +46,29 @@ function namesMatch(a, b) {
 }
 // ---- end team name matching ----
 
-export { nameWords, findTeamMatch, namesMatch }
+// ---- Aliases ----
+// A learned alias ("ELGIN OWLS" -> Elgin) beats the guessing above. aliasMap is
+// { [aliasKey]: teamId }. Kept identical in api/cron/check-scores.js.
+function aliasKey(raw) {
+  return nameWords(raw).join(' ')
+}
+
+function buildAliasMap(aliasRows) {
+  const map = {}
+  ;(aliasRows || []).forEach((a) => {
+    if (a.alias_key) map[a.alias_key] = a.team_id
+  })
+  return map
+}
+
+function matchTeam(raw, teams, aliasMap) {
+  const id = aliasMap?.[aliasKey(raw)]
+  if (id) {
+    const team = (teams || []).find((t) => t.id === id)
+    if (team) return team
+  }
+  return findTeamMatch(raw, teams)
+}
+// ---- end aliases ----
+
+export { nameWords, findTeamMatch, namesMatch, aliasKey, buildAliasMap, matchTeam }
