@@ -145,10 +145,14 @@ function parseReportCsv(text) {
   for (let i = headerIdx + 1; i < lines.length; i++) {
     const fields = parseCsvLine(lines[i])
     if (fields.length < header.length) continue
-    const jersey = parseInt(fields[jerseyIdx], 10)
-    if (Number.isNaN(jersey)) continue
-    const namePart = (fields[athleteIdx] || '').split(',')[0].trim()
+    const parsedJersey = parseInt(fields[jerseyIdx], 10)
+    // A row with "-" as its number is Hudl's "Unknown" player. It still counts toward the team's
+    // totals, so it is kept (jersey: null) instead of being thrown away.
+    const jersey = Number.isNaN(parsedJersey) ? null : parsedJersey
+    // Hudl sometimes puts the word "warning" in front of a name it isn't sure about.
+    const namePart = (fields[athleteIdx] || '').split(',')[0].trim().replace(/^warning\s*/i, '').trim()
     const suggestedName = namePart && namePart.toLowerCase() !== 'unknown' ? namePart : null
+    if (jersey === null && !(fields[athleteIdx] || '').trim() && !fields.slice(2).some((f) => /[1-9]/.test(f))) continue
     rows.push({
       jersey,
       suggestedName,
@@ -172,7 +176,30 @@ function parseReportCsv(text) {
       },
     })
   }
-  return rows
+  return mergeSameJersey(rows)
+}
+
+// Hudl can list one jersey number more than once (the same player entered twice, or two players
+// who wore the same number). The app stores one line of stats per jersey, so those rows are added
+// together rather than letting the last one overwrite the others. `mergedCount` lets the preview
+// warn about it. Rows with no jersey number are left alone.
+export function mergeSameJersey(rows) {
+  const out = []
+  const seen = new Map()
+  rows.forEach((row) => {
+    if (row.jersey === null || row.jersey === undefined) { out.push(row); return }
+    const first = seen.get(row.jersey)
+    if (!first) {
+      const copy = { ...row, stats: { ...row.stats } }
+      seen.set(row.jersey, copy)
+      out.push(copy)
+      return
+    }
+    Object.keys(row.stats).forEach((k) => { first.stats[k] = (first.stats[k] || 0) + (row.stats[k] || 0) })
+    first.mergedCount = (first.mergedCount || 1) + 1
+    first.mergedNames = [...new Set([...(first.mergedNames || [first.suggestedName]), row.suggestedName].filter(Boolean))]
+  })
+  return out
 }
 
 // Auto-detects which box score format a file is in and parses it accordingly.
@@ -199,8 +226,9 @@ export function parseBoxScoreFile(text) {
 // How many of a file's jersey numbers exist on a roster?
 export function jerseyOverlap(rows, roster) {
   const jerseys = new Set((roster || []).map((p) => p.jersey_number).filter((n) => n != null))
-  const total = rows.length
-  const matched = rows.filter((r) => jerseys.has(r.jersey)).length
+  const numbered = rows.filter((r) => r.jersey !== null && r.jersey !== undefined)
+  const total = numbered.length
+  const matched = numbered.filter((r) => jerseys.has(r.jersey)).length
   return { matched, total, fraction: total ? matched / total : 0 }
 }
 
@@ -251,13 +279,15 @@ export function analyzeEntry({ rows, roster, gameScore = null, existingStatRows 
 
   const matched = []
   const unmatched = []
-  rows.forEach((row) => {
+  const unnumbered = rows.filter((r) => r.jersey === null || r.jersey === undefined)
+  const numberedRows = rows.filter((r) => r.jersey !== null && r.jersey !== undefined)
+  numberedRows.forEach((row) => {
     const player = byJersey[row.jersey]
     if (player) matched.push({ row, player })
     else unmatched.push(row)
   })
 
-  const fraction = rows.length ? matched.length / rows.length : 0
+  const fraction = numberedRows.length ? matched.length / numberedRows.length : 0
   const pointsTotal = rows.reduce((s, r) => s + (r.stats.points || 0), 0)
 
   const warnings = []
@@ -266,17 +296,29 @@ export function analyzeEntry({ rows, roster, gameScore = null, existingStatRows 
     warnings.push('No player rows were found in this file.')
     blocking = true
   }
-  if ((roster || []).length > 0 && rows.length > 0 && fraction < 0.5) {
+  if ((roster || []).length > 0 && numberedRows.length > 0 && fraction < 0.5) {
     warnings.push(
-      `Only ${matched.length} of ${rows.length} jersey numbers match this roster — this may be the other team's file.`
+      `Only ${matched.length} of ${numberedRows.length} jersey numbers match this roster — this may be the other team's file.`
     )
     blocking = true // needs an explicit "import anyway"
   }
   if (gameScore != null && rows.length > 0 && pointsTotal !== gameScore) {
     warnings.push(`The file's points add up to ${pointsTotal}, but this game's score for this team is ${gameScore}.`)
   }
+  if (unnumbered.length > 0) {
+    const pts = unnumbered.reduce((sum, r) => sum + (r.stats.points || 0), 0)
+    warnings.push(
+      `${unnumbered.length} row${unnumbered.length === 1 ? ' has' : 's have'} no jersey number in the file (Hudl lists ${unnumbered.length === 1 ? 'it' : 'them'} as "Unknown", ${pts} point${pts === 1 ? '' : 's'}). ${unnumbered.length === 1 ? 'It is' : 'They are'} counted in the team total but can't be saved to a player.`
+    )
+  }
+  const merged = numberedRows.filter((r) => r.mergedCount > 1)
+  if (merged.length > 0) {
+    warnings.push(
+      `Hudl listed ${merged.map((r) => '#' + r.jersey).join(', ')} more than once, so those lines were added together${merged.some((r) => (r.mergedNames || []).length > 1) ? ' (they have different names - check the roster)' : ''}.`
+    )
+  }
   if (dupJerseys.size > 0) {
-    const dups = [...dupJerseys].filter((j) => rows.some((r) => r.jersey === j))
+    const dups = [...dupJerseys].filter((j) => numberedRows.some((r) => r.jersey === j))
     if (dups.length > 0) {
       warnings.push(
         `Two players on this roster share jersey ${dups.map((d) => '#' + d).join(', ')}. Fix the roster first so stats go to the right player.`
@@ -287,7 +329,7 @@ export function analyzeEntry({ rows, roster, gameScore = null, existingStatRows 
     warnings.push(`${existingStatRows} player${existingStatRows === 1 ? '' : 's'} already have stats in this game; matching players will be overwritten.`)
   }
 
-  return { matched, unmatched, fraction, pointsTotal, warnings, blocking, dupJerseys }
+  return { matched, unmatched, unnumbered, fraction, pointsTotal, warnings, blocking, dupJerseys }
 }
 
 // Builds the row written to player_game_stats. Only columns the file actually contained are
